@@ -1,0 +1,9 @@
+name: redacted_export
+version: 0.1.0
+description: "Export one whole session as redacted JSONL with original message ids, and verify it against the store."
+author: es6kr
+kind: standalone
+platforms:
+  - linux
+  - macos
+  - windows
