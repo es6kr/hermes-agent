@@ -20,7 +20,7 @@ from agent.redact import redact_sensitive_text
 from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession
 from persistence_assembly import open_persistence, open_persistence_reader, profile_scope
-from plugins.redacted_export import exporter, verify
+from plugins.redacted_export import verify, writer
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SID = "20990101_000000_synthetic"
@@ -104,7 +104,7 @@ def _assert_incomplete(out):
 def test_t1_more_than_20000_rows_with_ties_keeps_every_id_in_order(store, tmp_path):
     _seed(store, _rows(20_007, cluster=13))
     out = tmp_path / "out"
-    manifest = exporter.export_session_redacted(store, SID, out, page_size=500)
+    manifest = writer.export_session_redacted(store, SID, out, page_size=500)
     ids = [r["message_id"] for r in _records(out)]
     assert ids == _source_ids(store)
     assert len(ids) == len(set(ids)) == 20_007
@@ -117,8 +117,8 @@ def test_t1_more_than_20000_rows_with_ties_keeps_every_id_in_order(store, tmp_pa
 def test_t1a_every_page_size_gives_the_same_records(store, tmp_path, page_size):
     _seed(store, _rows(23, cluster=4))
     reference, out = tmp_path / "reference", tmp_path / "out"
-    exporter.export_session_redacted(store, SID, reference, page_size=1000)
-    manifest = exporter.export_session_redacted(store, SID, out, page_size=page_size)
+    writer.export_session_redacted(store, SID, reference, page_size=1000)
+    manifest = writer.export_session_redacted(store, SID, out, page_size=page_size)
     assert (out / "export.jsonl").read_bytes() == (reference / "export.jsonl").read_bytes()
     assert sum(page["records"] for page in manifest["pages"]) == 23
     assert all(page["records"] <= page_size for page in manifest["pages"])
@@ -128,7 +128,7 @@ def test_rewound_rows_are_part_of_the_full_session(store, tmp_path):
     _seed(store, _rows(6))
     store.messages.rewind_user_turn(SID, -1)
     out = tmp_path / "out"
-    exporter.export_session_redacted(store, SID, out, page_size=4)
+    writer.export_session_redacted(store, SID, out, page_size=4)
     records = _records(out)
     assert len(records) == 6
     assert {r["active"] for r in records} == {0, 1}
@@ -137,7 +137,7 @@ def test_rewound_rows_are_part_of_the_full_session(store, tmp_path):
 def test_output_is_owner_only(store, tmp_path):
     _seed(store, _rows(3))
     out = tmp_path / "out"
-    exporter.export_session_redacted(store, SID, out)
+    writer.export_session_redacted(store, SID, out)
     if sys.platform != "win32":
         assert (out.stat().st_mode & 0o077) == 0
         assert ((out / "export.jsonl").stat().st_mode & 0o077) == 0
@@ -145,9 +145,10 @@ def test_output_is_owner_only(store, tmp_path):
 
 # -- T2: snapshot consistency ----------------------------------------------------------------------
 
-def test_t2_writes_after_the_first_page_do_not_enter_the_snapshot(store, tmp_path):
-    _seed(store, _rows(10))
-    before = _source_ids(store)
+def _change_the_session_after_the_first_page(stage, page):
+    """Rewind, and append a row with an old clock, through another handle on another thread."""
+    if stage != "page_committed" or page != 1:
+        return
 
     def _mutate():
         with open_persistence(profile_scope()) as other:
@@ -155,21 +156,43 @@ def test_t2_writes_after_the_first_page_do_not_enter_the_snapshot(store, tmp_pat
             other.messages.append(SID, NewMessage.from_live(
                 {"role": "user", "content": "late row with an old clock", "timestamp": 1.0}))
 
-    def _checkpoint(stage, page):
-        if stage == "page_committed" and page == 1:
-            thread = threading.Thread(target=_mutate)
-            thread.start()
-            thread.join(30)
-            assert not thread.is_alive()
+    thread = threading.Thread(target=_mutate)
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive()
 
+
+def test_t2_writes_after_the_first_page_do_not_enter_a_pinned_snapshot(store, tmp_path):
+    _seed(store, _rows(10))
+    before = _source_ids(store)
     out = tmp_path / "out"
-    with open_persistence_reader(profile_scope().profile_dir) as reader:
-        exporter.export_session_redacted(reader, SID, out, page_size=3, checkpoint=_checkpoint)
+    writer.export_session_redacted(
+        store, SID, out, page_size=3, checkpoint=_change_the_session_after_the_first_page)
     records = _records(out)
     assert [r["message_id"] for r in records] == before
     assert all(r["active"] == 1 for r in records)
     assert len(_source_ids(store)) == 11
     assert verify.verify_export(store, out)["ok"] is False
+
+
+def test_t2_a_read_only_store_that_stays_still_is_exported(store, tmp_path):
+    _seed(store, _rows(10))
+    out = tmp_path / "out"
+    with open_persistence_reader(profile_scope().profile_dir) as reader:
+        manifest = writer.export_session_redacted(reader, SID, out, page_size=3)
+        assert verify.verify_export(reader, out)["ok"] is True
+    assert manifest["expected_rows"] == 10
+    assert manifest["snapshot_pinned"] is False
+
+
+def test_t2_a_write_during_a_read_only_export_leaves_it_incomplete(store, tmp_path):
+    _seed(store, _rows(10))
+    out = tmp_path / "out"
+    with open_persistence_reader(profile_scope().profile_dir) as reader:
+        with pytest.raises(writer.ExportError, match="changed while it was read"):
+            writer.export_session_redacted(
+                reader, SID, out, page_size=3, checkpoint=_change_the_session_after_the_first_page)
+    _assert_incomplete(out)
 
 
 # -- T3: interruption, no resume, duplicates -------------------------------------------------------
@@ -188,19 +211,19 @@ def test_t3_interruption_leaves_an_incomplete_export_that_is_never_continued(sto
 
     out = tmp_path / "out"
     with pytest.raises(_Stop):
-        exporter.export_session_redacted(store, SID, out, page_size=3, checkpoint=_checkpoint)
+        writer.export_session_redacted(store, SID, out, page_size=3, checkpoint=_checkpoint)
     _assert_incomplete(out)
     committed = len(_manifest(out)["pages"])
     assert committed == (1 if stop_at == "page_committed" else 0)
     assert verify.verify_export(store, out)["ok"] is False
 
     left_behind = _all_bytes(out)
-    with pytest.raises(exporter.ExportError):
-        exporter.export_session_redacted(store, SID, out, page_size=3)
+    with pytest.raises(writer.ExportError):
+        writer.export_session_redacted(store, SID, out, page_size=3)
     assert _all_bytes(out) == left_behind
 
     fresh = tmp_path / "fresh"
-    exporter.export_session_redacted(store, SID, fresh, page_size=3)
+    writer.export_session_redacted(store, SID, fresh, page_size=3)
     assert verify.verify_export(store, fresh)["ok"] is True
 
 
@@ -218,8 +241,8 @@ def test_t3b_a_repeated_boundary_row_fails_instead_of_being_deduplicated(store, 
 
     monkeypatch.setattr(store.messages, "read_transcript", _repeating)
     out = tmp_path / "out"
-    with pytest.raises(exporter.ExportError):
-        exporter.export_session_redacted(store, SID, out, page_size=3)
+    with pytest.raises(writer.ExportError):
+        writer.export_session_redacted(store, SID, out, page_size=3)
     _assert_incomplete(out)
 
 
@@ -252,7 +275,7 @@ def test_t4_secrets_are_masked_everywhere_and_ids_are_preserved(store, tmp_path,
     ])
     out = tmp_path / "out"
     caplog.set_level(logging.DEBUG)
-    manifest = exporter.export_session_redacted(store, SID, out, page_size=2)
+    manifest = writer.export_session_redacted(store, SID, out, page_size=2)
     blob = _all_bytes(out).decode("utf-8")
     for needle in _needles(fakes):
         assert needle not in blob
@@ -269,7 +292,7 @@ def test_t4_secrets_are_masked_everywhere_and_ids_are_preserved(store, tmp_path,
     source_keys = set(store.maintenance.export_session(SID, include_inactive=True).messages[0].as_wire_row())
     assert set(records[0]) == (source_keys - {"id"}) | {"message_id"}
     receipt = verify.verify_export(store, out)
-    assert receipt["ok"] is True
+    assert receipt["ok"] is True, json.dumps(receipt)
     assert receipt["redaction_ok"] is True
 
 
@@ -282,10 +305,10 @@ def test_t4_a_redaction_failure_stops_without_showing_the_source(store, tmp_path
             raise RuntimeError(f"cannot redact {text}")
         return text
 
-    monkeypatch.setattr(exporter, "redact_sensitive_text", _boom)
+    monkeypatch.setattr(writer, "redact_sensitive_text", _boom)
     out = tmp_path / "out"
-    with pytest.raises(exporter.ExportError) as failure:
-        exporter.export_session_redacted(store, SID, out)
+    with pytest.raises(writer.ExportError) as failure:
+        writer.export_session_redacted(store, SID, out)
     assert fakes["prefixed_key"] not in str(failure.value)
     assert failure.value.__cause__ is None and failure.value.__suppress_context__
     assert fakes["prefixed_key"].encode() not in _all_bytes(out)
@@ -293,17 +316,23 @@ def test_t4_a_redaction_failure_stops_without_showing_the_source(store, tmp_path
     _assert_incomplete(out)
 
 
+def test_t4_text_the_redactor_never_settles_on_is_refused(monkeypatch):
+    monkeypatch.setattr(writer, "redact_sensitive_text", lambda text, **kwargs: text + "x")
+    with pytest.raises(writer.ExportError):
+        writer.redact_record({"id": 1, "session_id": SID, "content": "synthetic"})
+
+
 def test_t4_an_unsupported_value_is_refused():
-    with pytest.raises(exporter.ExportError):
-        exporter.redact_record({"id": 1, "session_id": SID, "content": b"bytes"})
+    with pytest.raises(writer.ExportError):
+        writer.redact_record({"id": 1, "session_id": SID, "content": b"bytes"})
 
 
 def test_t4a_a_secret_inside_a_preserved_id_fails_closed(store, tmp_path):
     session_id = "sk-" + _token(40)
     _seed(store, _rows(2), session_id=session_id)
     out = tmp_path / "out"
-    with pytest.raises(exporter.ExportError) as failure:
-        exporter.export_session_redacted(store, session_id, out)
+    with pytest.raises(writer.ExportError) as failure:
+        writer.export_session_redacted(store, session_id, out)
     assert session_id not in str(failure.value)
     assert not out.exists() or session_id.encode() not in _all_bytes(out)
     _assert_incomplete(out)
@@ -334,7 +363,7 @@ def _duplicate(lines):
 def test_t5_damaged_output_fails_verification(store, tmp_path, damage, rehash):
     _seed(store, _rows(7))
     out = tmp_path / "out"
-    exporter.export_session_redacted(store, SID, out, page_size=3)
+    writer.export_session_redacted(store, SID, out, page_size=3)
     target = out / "export.jsonl"
     body = "".join(line + "\n" for line in damage(target.read_text(encoding="utf-8").splitlines()))
     target.write_text(body, encoding="utf-8")
@@ -350,7 +379,7 @@ def test_t5_damaged_output_fails_verification(store, tmp_path, damage, rehash):
 def test_t5_redaction_is_judged_separately_from_completeness(store, tmp_path):
     _seed(store, _rows(3))
     out = tmp_path / "out"
-    exporter.export_session_redacted(store, SID, out)
+    writer.export_session_redacted(store, SID, out)
     target = out / "export.jsonl"
     leaked = "sk-" + _token(40)
     target.write_text(target.read_text(encoding="utf-8").replace("synthetic 1", leaked), encoding="utf-8")
@@ -366,8 +395,8 @@ def test_t5_redaction_is_judged_separately_from_completeness(store, tmp_path):
 def test_t7_only_the_exact_id_is_accepted(store, tmp_path):
     _seed(store, _rows(3))
     for wrong in (SID[:-4], "", "*"):
-        with pytest.raises(exporter.ExportError):
-            exporter.export_session_redacted(store, wrong, tmp_path / "out")
+        with pytest.raises(writer.ExportError):
+            writer.export_session_redacted(store, wrong, tmp_path / "out")
     assert not (tmp_path / "out").exists()
 
 
@@ -377,7 +406,7 @@ def test_t7_compression_lineage_is_not_expanded(store, tmp_path):
     child = "20990101_000001_synthetic"
     _seed(store, _rows(3), session_id=child, parent_session_id=SID)
     out = tmp_path / "out"
-    manifest = exporter.export_session_redacted(store, child, out)
+    manifest = writer.export_session_redacted(store, child, out)
     assert {r["session_id"] for r in _records(out)} == {child}
     assert manifest["expected_rows"] == 3
     assert manifest["lineage_expanded"] is False
@@ -387,7 +416,7 @@ def test_t7_compression_lineage_is_not_expanded(store, tmp_path):
 
 def _hermes(*args):
     return subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], cwd=REPO_ROOT,
-                          capture_output=True, text=True, timeout=240)
+                          capture_output=True, text=True, timeout=240, check=False)
 
 
 def _enable(home, enabled):
